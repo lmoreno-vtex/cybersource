@@ -6,6 +6,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- Card token support (Payment Provider Protocol 2.0.0): authorize saved cards with their Cybersource TMS payment instrument, create a token when VTEX asks to save the card, and return it as `generatedCardToken`
+- "Authorize saved cards without CVV" setting, which tells Checkout whether a saved card needs its CVV
+
 ## [1.27.0] - 2024-10-15
 
 ### Added
