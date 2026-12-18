@@ -76,10 +76,13 @@ namespace Cybersource.Services
                 bool isDebit = false;
                 string cardType = null;
                 CybersourceConstants.CardType cardBrandName = default;
-                if (!string.IsNullOrWhiteSpace(createPaymentRequest.Card?.Bin))
+                // A saved card token payment may come without the card's BIN: use the one kept with the token
+                string bin = !string.IsNullOrWhiteSpace(createPaymentRequest.Card?.Bin)
+                    ? createPaymentRequest.Card.Bin
+                    : GetTokenExtraData(createPaymentRequest.CardTokenData?.TokenExtraData, TokenExtraDataBin);
+                if (!string.IsNullOrWhiteSpace(bin))
                 {
-                    // A saved card token payment may come without the card's BIN
-                    this.BinLookup(createPaymentRequest.Card.Bin, createPaymentRequest.PaymentMethod, out isDebit, out cardType, out cardBrandName, merchantSettings);
+                    this.BinLookup(bin, createPaymentRequest.PaymentMethod, out isDebit, out cardType, out cardBrandName, merchantSettings);
                 }
 
                 if(!string.IsNullOrWhiteSpace(createPaymentRequest.PaymentMethod))
@@ -176,8 +179,6 @@ namespace Cybersource.Services
                 {
                     payment.processingInformation.capture = "true";
                 }
-
-                this.SetCardTokenProcessing(payment.processingInformation, createPaymentRequest);
 
                 if(isDebit && createPaymentRequest.Installments > 0)
                 {
@@ -598,7 +599,7 @@ namespace Cybersource.Services
                 {
                     paymentData = new PaymentData
                     {
-                        CreatePaymentRequest = createPaymentRequest
+                        CreatePaymentRequest = WithoutCardTokenCvv(createPaymentRequest)
                     };
                 }
                 else if (paymentData.CreatePaymentResponse != null && string.IsNullOrEmpty(authenticationTransactionId) && paymentData.CreatePaymentResponse.Status != null)
@@ -695,8 +696,28 @@ namespace Cybersource.Services
                     // await _cybersourceRepository.SavePaymentData(paymentData.PaymentId, paymentData);
                 }
                 
+                if (createPaymentRequest.UseCardToken && !IsCardTokenPayment(createPaymentRequest))
+                {
+                    // Only TOKEN_VALUE tokens are declared in the configuration; anything else can't be charged
+                    _context.Vtex.Logger.Warn("CreatePayment", "CardToken", "Unsupported or missing card token", new[] { ("PaymentId", createPaymentRequest.PaymentId), ("CardTokenType", createPaymentRequest.CardTokenData?.CardTokenType) });
+                    createPaymentResponse = new CreatePaymentResponse
+                    {
+                        PaymentId = createPaymentRequest.PaymentId,
+                        Status = CybersourceConstants.VtexAuthStatus.Denied,
+                        Message = "Unsupported or missing card token"
+                    };
+
+                    return (createPaymentResponse, paymentsResponse);
+                }
+
                 bool isPayerAuth = false;
                 Payments payment = await this.BuildPayment(createPaymentRequest, merchantSettings);
+
+                // Only the authorization carries the token flags, not the payer authentication (/risk) calls that also use BuildPayment
+                if (payment?.processingInformation != null)
+                {
+                    this.SetCardTokenProcessing(payment.processingInformation, createPaymentRequest);
+                }
                 try
                 {
                     ConsumerAuthenticationInformation consumerAuthenticationInformationToCopy = consumerAuthenticationInformation ?? paymentData.ConsumerAuthenticationInformation;
@@ -845,8 +866,8 @@ namespace Cybersource.Services
 
             _context.Vtex.Logger.Info("CreatePayment", "Response", createPaymentRequest.OrderId, new[] {
                 ("createPaymentRequest", SerializeForLog(createPaymentRequest)),
-                ("createPaymentResponse", JsonConvert.SerializeObject(createPaymentResponse)),
-                ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse)) });
+                ("createPaymentResponse", LogMasking.Mask(JsonConvert.SerializeObject(createPaymentResponse))),
+                ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse))) });
             
             return (createPaymentResponse, paymentsResponse);
         }
@@ -1658,7 +1679,7 @@ namespace Cybersource.Services
 
                 paymentData = new PaymentData
                 {
-                    CreatePaymentRequest = createPaymentRequest,
+                    CreatePaymentRequest = WithoutCardTokenCvv(createPaymentRequest),
                     PayerAuthReferenceId = paymentsResponse.ConsumerAuthenticationInformation.ReferenceId,
                     CreatePaymentResponse = createPaymentResponse
                 };
@@ -1678,8 +1699,8 @@ namespace Cybersource.Services
             _context.Vtex.Logger.Debug("SetupPayerAuth", null, string.Empty,
                 new[] {
                     ("createPaymentRequest", SerializeForLog(createPaymentRequest)),
-                    ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse)),
-                    ("createPaymentResponse", JsonConvert.SerializeObject(createPaymentResponse))
+                    ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse))),
+                    ("createPaymentResponse", LogMasking.Mask(JsonConvert.SerializeObject(createPaymentResponse)))
                 });
 
             return createPaymentResponse;
@@ -1712,8 +1733,8 @@ namespace Cybersource.Services
 
                     _context.Vtex.Logger.Debug("CheckPayerAuthEnrollment", null, string.Empty, new[]
                     {
-                        ("createPaymentRequest", JsonConvert.SerializeObject(paymentData.CreatePaymentRequest)),
-                        ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse))
+                        ("createPaymentRequest", SerializeForLog(paymentData.CreatePaymentRequest)),
+                        ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse)))
                     });
                 }
                 catch (Exception ex)
@@ -1725,8 +1746,8 @@ namespace Cybersource.Services
             {
                 _context.Vtex.Logger.Warn("CheckPayerAuthEnrollment", null, "Missing PayerAuthReferenceId", new[]
                 {
-                    ("createPaymentRequest", JsonConvert.SerializeObject(paymentData.CreatePaymentRequest)),
-                    ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse))
+                    ("createPaymentRequest", SerializeForLog(paymentData.CreatePaymentRequest)),
+                    ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse)))
                 });
             }
 
@@ -1761,7 +1782,7 @@ namespace Cybersource.Services
             _context.Vtex.Logger.Debug("ValidateAuthenticationResults", null, string.Empty, new[]
             {
                 ("createPaymentRequest", SerializeForLog(createPaymentRequest)),
-                ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse))
+                ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse)))
             });
 
             return paymentsResponse;
@@ -2813,7 +2834,7 @@ namespace Cybersource.Services
                 new[]
                 {
                     ( "merchantSettings", JsonConvert.SerializeObject(merchantSettings) ),
-                    ( "createPaymentRequest", JsonConvert.SerializeObject(createPaymentRequest) )
+                    ( "createPaymentRequest", SerializeForLog(createPaymentRequest) )
                 });
             }
 
@@ -2879,7 +2900,7 @@ namespace Cybersource.Services
                                 }
 
                                 // MC
-                                if ((paymentsResponse.PaymentInformation.card.type.Equals("002") &&
+                                if (((paymentsResponse.PaymentInformation?.card?.type ?? this.GetCardType(createPaymentRequest.PaymentMethod) ?? string.Empty).Equals("002") &&
                                     string.IsNullOrEmpty(paymentsResponse.ConsumerAuthenticationInformation.UcafCollectionIndicator)) ||
                                     (!string.IsNullOrEmpty(paymentsResponse.ConsumerAuthenticationInformation.UcafCollectionIndicator) &&
                                     paymentsResponse.ConsumerAuthenticationInformation.UcafCollectionIndicator.Equals("0")))
@@ -2891,7 +2912,7 @@ namespace Cybersource.Services
                                 }
 
                                 // Visa or Amex
-                                if ((paymentsResponse.PaymentInformation.card.type.Equals("001") || paymentsResponse.PaymentInformation.card.type.Equals("003")) &&
+                                if (((paymentsResponse.PaymentInformation?.card?.type ?? this.GetCardType(createPaymentRequest.PaymentMethod) ?? string.Empty).Equals("001") || (paymentsResponse.PaymentInformation?.card?.type ?? this.GetCardType(createPaymentRequest.PaymentMethod) ?? string.Empty).Equals("003")) &&
                                     (string.IsNullOrEmpty(paymentsResponse.ConsumerAuthenticationInformation.Eci)) ||
                                     (!string.IsNullOrEmpty(paymentsResponse.ConsumerAuthenticationInformation.Eci) &&
                                     (paymentsResponse.ConsumerAuthenticationInformation.Eci.Equals("00") ||
@@ -3069,8 +3090,8 @@ namespace Cybersource.Services
                             _context.Vtex.Logger.Warn("CreatePayment", null, $"Invalid Status: {paymentsResponse.Status}", new[]
                             {
                                 ("OrderId", createPaymentRequest.OrderId), ("createPaymentRequest", SerializeForLog(createPaymentRequest)),
-                                ("createPaymentResponse", JsonConvert.SerializeObject(createPaymentResponse)),
-                                ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse))
+                                ("createPaymentResponse", LogMasking.Mask(JsonConvert.SerializeObject(createPaymentResponse))),
+                                ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse)))
                             });
                             break;
                     }
@@ -3081,8 +3102,8 @@ namespace Cybersource.Services
                     _context.Vtex.Logger.Error("CreatePayment", null, $"Invalid Status: {paymentsResponse.Status}", ex, new[]
                             {
                                 ("OrderId", createPaymentRequest.OrderId), ("createPaymentRequest", SerializeForLog(createPaymentRequest)),
-                                ("createPaymentResponse", JsonConvert.SerializeObject(createPaymentResponse)),
-                                ("paymentsResponse", JsonConvert.SerializeObject(paymentsResponse))
+                                ("createPaymentResponse", LogMasking.Mask(JsonConvert.SerializeObject(createPaymentResponse))),
+                                ("paymentsResponse", LogMasking.Mask(JsonConvert.SerializeObject(paymentsResponse)))
                             });
                 }
             }
@@ -3341,8 +3362,12 @@ namespace Cybersource.Services
                     {
                         id = createPaymentRequest.CardTokenData.CardTokenValue
                     },
-                    // Send the CVV only when the buyer typed it; the saved card token holds the rest
-                    card = string.IsNullOrWhiteSpace(cvv) ? null : new Card { securityCode = cvv }
+                    // The token holds the card; send the brand (payer authentication reads it back) and the CVV only when the buyer typed it
+                    card = new Card
+                    {
+                        type = cardType,
+                        securityCode = string.IsNullOrWhiteSpace(cvv) ? null : cvv
+                    }
                 };
             }
 
@@ -3400,6 +3425,12 @@ namespace Cybersource.Services
         /// </summary>
         private void SetGeneratedCardToken(CreatePaymentResponse createPaymentResponse, CreatePaymentRequest createPaymentRequest, PaymentsResponse paymentsResponse, MerchantSettings merchantSettings)
         {
+            // Never hand a token back for a payment that wasn't authorized (denied, error, or rejected by Decision Manager)
+            if (createPaymentResponse.Status == null || createPaymentResponse.Status.Equals(CybersourceConstants.VtexAuthStatus.Denied))
+            {
+                return;
+            }
+
             bool useCvvForAuthorization = !merchantSettings.AuthorizeSavedCardsWithoutCvv;
             if (IsCardTokenPayment(createPaymentRequest))
             {
@@ -3414,6 +3445,13 @@ namespace Cybersource.Services
             }
             else if (createPaymentRequest.SaveCreditCard && !string.IsNullOrWhiteSpace(paymentsResponse?.TokenInformation?.PaymentInstrument?.Id))
             {
+                // Keep the BIN with the token: saved card payments may not carry it, and it drives the brand and debit checks
+                Dictionary<string, string> tokenExtraData = null;
+                if (!string.IsNullOrWhiteSpace(createPaymentRequest.Card?.Bin))
+                {
+                    tokenExtraData = new Dictionary<string, string> { { TokenExtraDataBin, createPaymentRequest.Card.Bin } };
+                }
+
                 createPaymentResponse.IsNewTokenization = true;
                 createPaymentResponse.GeneratedCardToken = new VtexGeneratedCardToken
                 {
@@ -3421,30 +3459,48 @@ namespace Cybersource.Services
                     CardTokenValue = paymentsResponse.TokenInformation.PaymentInstrument.Id,
                     CardTokenExpiryMonth = createPaymentRequest.Card?.Expiration?.Month,
                     CardTokenExpiryYear = createPaymentRequest.Card?.Expiration?.Year,
+                    TokenExtraData = tokenExtraData,
                     UseCvvForAuthorization = useCvvForAuthorization
                 };
             }
         }
 
+        private const string TokenExtraDataBin = "bin";
+
+        private static string GetTokenExtraData(Dictionary<string, string> tokenExtraData, string key)
+        {
+            return tokenExtraData != null && tokenExtraData.TryGetValue(key, out string value) ? value : null;
+        }
+
         /// <summary>
-        /// Serializes the payment request for logs without the saved card's CVV
+        /// Serializes the payment request for logs without CVVs or saved card tokens
         /// </summary>
         private static string SerializeForLog(CreatePaymentRequest createPaymentRequest)
         {
+            return LogMasking.Mask(JsonConvert.SerializeObject(createPaymentRequest));
+        }
+
+        /// <summary>
+        /// Copy of the payment request to keep in VBase: the saved card's CVV is never stored
+        /// </summary>
+        private static CreatePaymentRequest WithoutCardTokenCvv(CreatePaymentRequest createPaymentRequest)
+        {
             if (string.IsNullOrEmpty(createPaymentRequest?.CardTokenData?.CardTokenCvv))
             {
-                return JsonConvert.SerializeObject(createPaymentRequest);
+                return createPaymentRequest;
             }
 
-            CreatePaymentRequest masked = DeepCopy<CreatePaymentRequest>(createPaymentRequest);
-            masked.CardTokenData.CardTokenCvv = "***";
-            return JsonConvert.SerializeObject(masked);
+            CreatePaymentRequest copy = DeepCopy<CreatePaymentRequest>(createPaymentRequest);
+            copy.CardTokenData.CardTokenCvv = null;
+            return copy;
         }
 
         private static bool IsCardTokenPayment(CreatePaymentRequest createPaymentRequest)
         {
             return createPaymentRequest.UseCardToken
-                && !string.IsNullOrWhiteSpace(createPaymentRequest.CardTokenData?.CardTokenValue);
+                && !string.IsNullOrWhiteSpace(createPaymentRequest.CardTokenData?.CardTokenValue)
+                && (string.IsNullOrWhiteSpace(createPaymentRequest.CardTokenData.CardTokenType)
+                    || createPaymentRequest.CardTokenData.CardTokenType.Equals(CybersourceConstants.CardToken.TokenValue, StringComparison.OrdinalIgnoreCase));
         }
 
         private static T DeepCopy<T>(object objToCopy)
